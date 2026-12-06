@@ -1,0 +1,7 @@
+# 压测器（loadgen/）与采集 / 出图（telemetry/）跑在宿主机上，只需要这几个轻量依赖；
+# 不需要在本机安装 prefect 本体（Prefect 3.6.8 + prefect-redis 0.2.11 都在容器镜像里）。
+httpx>=0.27
+websockets>=14
+redis>=5.0
+pandas>=2.2
+matplotlib>=3.9

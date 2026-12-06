@@ -1,0 +1,110 @@
+# 同机双栈对照实验：Prefect 3.6.8 纯内存模式 vs Prefect 3.6.8 + Redis 8.0
+#
+#   server-mem    对照组 A：默认内存模式（In-Memory Broker + memory:// Docket）
+#   server-redis  实验组 B：prefect-redis 0.2.11 接管事件总线（Redis DB 0）+ Docket（Redis DB 1）
+#
+# 两个 Server 共用同一个镜像、相同的容器内存上限、同一 PostgreSQL 实例里的两个独立库，
+# 由 loadgen/ 里的统一压测器注入完全相同的流量。
+#
+# 可用环境变量覆盖的开关（例如 MEM_LIMIT=512m docker compose up -d）：
+#   MEM_LIMIT            两个 Server 的内存上限（默认 768m，同时禁用 swap）
+#   REDIS_MAXMEMORY      Redis maxmemory（默认 512mb，策略固定为 noeviction）
+#   REDIS_PASSWORD       Redis 密码（默认 lab_redis_pwd）
+#   TRIM_IDLE_THRESHOLD  实验组空闲消费者组裁剪阈值，秒（默认 60，生产默认 300）
+#   TRIM_EVERY           实验组流裁剪 / 空消费组巡检周期，秒（默认 60）
+#   DOCKET_URL           实验组 Docket 后端；设为 memory:// 即“只迁事件队列、漏迁 Docket”的对照轮次
+#   MEM_PORT / REDIS_STACK_PORT / REDIS_PORT   宿主机端口（默认 4200 / 4201 / 6379）
+
+name: prefect-368-redis8-lab
+
+x-prefect-server: &prefect-server
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.prefect
+  image: prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11
+  command: prefect server start --host 0.0.0.0 --port 4200
+  # 压低内存上限且不允许使用 swap，让增长曲线更快暴露、OOMKill 行为可复现。
+  # 默认 768m 下两个场景的对照组都不会 OOM；复现对照组 OOM 用 MEM_LIMIT=320m + 3000 个 Deployment（见 README“实测结论”）
+  mem_limit: ${MEM_LIMIT:-768m}
+  memswap_limit: ${MEM_LIMIT:-768m}
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4200/api/health', timeout=3)"]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+    start_period: 30s
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: prefect
+      POSTGRES_PASSWORD: prefect
+    volumes:
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prefect"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:8.0-alpine
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:-lab_redis_pwd}
+      --maxmemory ${REDIS_MAXMEMORY:-512mb}
+      --maxmemory-policy noeviction
+      --save ""
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-lab_redis_pwd}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # 对照组 A：纯默认内存模式（In-Memory Broker + memory:// Docket）
+  server-mem:
+    <<: *prefect-server
+    container_name: server-mem
+    ports:
+      - "${MEM_PORT:-4200}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect_mem
+      # 压测实验不向外发送用量统计，也少一个与实验无关的后台请求
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # 实验组 B：Redis 8.0 接管事件总线（DB 0）+ Docket（DB 1）
+  server-redis:
+    <<: *prefect-server
+    container_name: server-redis
+    ports:
+      - "${REDIS_STACK_PORT:-4201}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect_redis
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+      PREFECT_MESSAGING_BROKER: prefect_redis.messaging
+      PREFECT_MESSAGING_CACHE: prefect_redis.messaging
+      PREFECT_SERVER_EVENTS_CAUSAL_ORDERING: prefect_redis.ordering
+      # prefect-redis 0.2.10+ 支持单行 URL 配置（redis://:<password>@host:port/db）
+      PREFECT_REDIS_MESSAGING_URL: redis://:${REDIS_PASSWORD:-lab_redis_pwd}@redis:6379/0
+      # 实验室把空闲消费者组裁剪阈值从默认 300s 压到 60s，方便快速观察回收
+      PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_IDLE_THRESHOLD: "${TRIM_IDLE_THRESHOLD:-60}"
+      # 流裁剪 / 空消费组巡检的周期，秒（默认 60；events 流 XLEN 的锯齿周期由它决定）
+      PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_EVERY: "${TRIM_EVERY:-60}"
+      # 把 Docket 后台任务也迁出内存（否则会停留在进程内 fakeredis）
+      PREFECT_SERVER_DOCKET_URL: ${DOCKET_URL:-redis://:${REDIS_PASSWORD:-lab_redis_pwd}@redis:6379/1}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }

@@ -1,0 +1,13 @@
+# 宿主机侧的 Python 虚拟环境与缓存
+.venv/
+__pycache__/
+*.pyc
+
+# 实验数据（CSV / 报告图）。需要留存某一轮的结果时：make archive NAME=xxx 后再按需添加
+data/
+
+# 本地覆盖（Redis 密码、内存上限等），不要提交
+.env
+
+# ruff / 工具缓存
+.ruff_cache/
