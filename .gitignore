@@ -14,3 +14,6 @@ data/
 
 # 文档
 docs/
+
+# 迁移演练：3.6.8 脏库快照（几百 MB，本机用 seed.sh 重建）
+pg_migration/snapshots/

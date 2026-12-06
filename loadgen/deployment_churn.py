@@ -28,6 +28,8 @@ import httpx
 FLOW_NAME = "lab-churn-noop"
 POOL_NAME = "lab-churn-pool"
 DEFAULT_OUT = "data/current/deployment_churn.csv"
+CREATE_RETRIES = 6      # 注册单个 Deployment 时，传输层错误的最多尝试次数
+RETRY_BACKOFF = 0.5     # 重试间隔 = RETRY_BACKOFF × 第几次，秒
 
 
 @dataclass
@@ -141,7 +143,20 @@ async def register_deployments(
 
     async def one(index: int) -> None:
         async with semaphore:
-            response, _ = await timed_post(client, "/api/deployments/", deployment_payload(args, flow_id, index))
+            response = None
+            for attempt in range(1, CREATE_RETRIES + 1):
+                try:
+                    response, _ = await timed_post(client, "/api/deployments/", deployment_payload(args, flow_id, index))
+                    break
+                except httpx.HTTPError as exc:
+                    # 主机很忙时单个请求可能超时，或者撞上服务端关闭空闲的 keep-alive 连接。
+                    # 注册是幂等的 upsert，重试是安全的；重试到底才算失败。
+                    if attempt == CREATE_RETRIES:
+                        result.failed += 1
+                        if result.first_error is None:
+                            result.first_error = f"{_common.error_kind(exc)}（重试 {CREATE_RETRIES} 次后）"
+                        return
+                    await asyncio.sleep(RETRY_BACKOFF * attempt)
         # 服务端对 (flow_id, name) 做 upsert：201 = 新建，200 = 同名已存在被更新
         if response.status_code == 201:
             result.created += 1
@@ -251,7 +266,7 @@ def print_summary(
         _common.render_table(
             ["目标", "Deployment 新建", "更新", "失败", "心跳成功", "心跳失败", "心跳 p95", "Scheduled", "Late"],
             rows,
-            [8, 18, 8, 8, 12, 12, 12, 12, 10],
+            [12, 18, 8, 8, 12, 12, 12, 12, 10],
         )
     )
     for target in targets:

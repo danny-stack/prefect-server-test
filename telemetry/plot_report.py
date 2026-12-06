@@ -41,16 +41,39 @@ INK = {
 # 分类色按参考调色板的固定槽位顺序取用，不循环、不现造。
 # 颜色跟随实体：槽位 1 蓝 = 对照组 A，槽位 2 绿 = 实验组 B 及其后端 Redis。
 CONTROL, EXPERIMENT = "#2a78d6", "#008300"
-SERIES_COLORS = (CONTROL, EXPERIMENT, "#e87ba4", "#eda100")
+SERIES_COLORS = (CONTROL, EXPERIMENT, "#e87ba4", "#eda100", "#1baf7a", "#eb6834", "#4a3aa7", "#e34948")
 # 状态色只用于 OOM 这类“状态”标记，并且总是带文字标签，绝不单靠颜色表意
 STATUS_CRITICAL = "#d03b3b"
 SOLID, DASHED = "-", (0, (5, 3))
 
+# 颜色跟随实体：每个容器 / 压测目标有固定的槽位，不随列顺序或本轮出现了哪几组而变。
+# 槽位就是参考调色板的固定顺序（蓝 / 绿 / 品红 / 黄 / 青 / 橙 / 紫 / 红）：
+#   A / B / C / D 四组占前四个（前四个槽位通过了全配对校验）；
+#   组合乙的 F（青）和 E（紫）单独挑过：和 B 的绿同图时三者两两可分（绿 + 橙在红绿色盲下分不开，所以没用橙）。
+SERVER_SLOTS = {"server-mem": 0, "server-redis": 1, "server-mem-3629": 2, "server-mem-396": 3, "server-redis-3629": 4, "server-redis-396": 6}
+TARGET_SLOTS = {"mem": 0, "redis": 1, "mem3629": 2, "mem396": 3, "redis3629": 4, "redis396": 6}
 STACK_LABEL = {
-    "server-mem": "A · server-mem (in-memory)",
-    "server-redis": "B · server-redis (Redis 8.0)",
+    "server-mem": "A · server-mem (3.6.8, in-memory)",
+    "server-redis": "B · server-redis (3.6.8 + prefect-redis 0.2.11)",
+    "server-mem-3629": "C · server-mem-3629 (3.6.29, in-memory)",
+    "server-mem-396": "D · server-mem-396 (3.9.6, in-memory)",
+    "server-mem-368-320m": "A · 3.6.8 in-memory (320m round)",
+    "server-redis-3629": "F · server-redis-3629 (3.6.29 + prefect-redis 0.2.11)",
+    "server-redis-396": "E · server-redis-396 (3.9.6 + prefect-redis 0.3.2)",
 }
-TARGET_KIND = {"mem": "A · in-memory", "redis": "B · Redis 8.0"}
+TARGET_KIND = {
+    "mem": "A · 3.6.8 in-memory",
+    "redis": "B · 3.6.8 + Redis",
+    "mem3629": "C · 3.6.29 in-memory",
+    "mem396": "D · 3.9.6 in-memory",
+    "redis3629": "F · 3.6.29 + Redis",
+    "redis396": "E · 3.9.6 + Redis",
+}
+# 不属于任何实验组的基础设施容器（共用的 PostgreSQL）：用弱化的灰，不占分类色槽位
+INFRA_COLOR = INK["muted"]
+# 分段斜率的段长与“预热基线”的时刻（分钟，相对 collector 起点）
+SEGMENT_MINUTES = 5.0
+WARMUP_MINUTES = 5.0
 
 
 @dataclass
@@ -78,6 +101,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--events", default=str(DATA_DIR / "event_storm.csv"), help="event_storm.py 的 CSV（可选）")
     parser.add_argument("--churn", default=str(DATA_DIR / "deployment_churn.csv"), help="deployment_churn.py 的 CSV（可选）")
     parser.add_argument("--chaos", default=str(DATA_DIR / "chaos_kills.csv"), help="chaos_kill.sh 的 CSV（可选）")
+    parser.add_argument("--redis-restarts", default=str(DATA_DIR / "redis_restarts.csv"), help="redis_restart.sh 的 CSV（可选）")
     parser.add_argument("--out", default=str(DATA_DIR / "report.png"), help="图片输出路径")
     parser.add_argument("--title", default="Prefect 3.6.8: in-memory (A) vs prefect-redis 0.2.11 + Redis 8.0 (B)", help="图标题")
     parser.add_argument("--smooth", type=int, default=1, help="滑动均值窗口（采样点数），1 表示画原始值（默认 1）")
@@ -101,6 +125,36 @@ def discover_servers(metrics: pd.DataFrame) -> list[tuple[str, str]]:
     if not prefixes:
         sys.exit("metrics CSV 里找不到 server_*_rss_mb 列，请确认它来自 telemetry/collector.py")
     return [(prefix, prefix.replace("_", "-")) for prefix in prefixes]
+
+
+def color_slots(keys: list[str], fixed: dict[str, int]) -> list[int]:
+    """给每个实体分配调色板槽位：有固定槽位的用固定槽位，其余按出现顺序取还没被占用的。"""
+    used = {fixed[key] for key in keys if key in fixed}
+    slots: list[int] = []
+    for key in keys:
+        if key in fixed:
+            slots.append(fixed[key])
+            continue
+        slot = next(i for i in range(len(SERIES_COLORS)) if i not in used)
+        used.add(slot)
+        slots.append(slot)
+    return slots
+
+
+def discover_redis(metrics: pd.DataFrame) -> list[tuple[str, str, str]]:
+    """从列名里找出被采样的 Redis 实例：返回 (列前缀, 所属 Server 容器名, 颜色)。
+
+    前缀为空的是主实例（server-redis 的后端）；其余是 collector 的 --extra-redis 带进来的，
+    前缀就是使用它的 Server 容器名。Redis 用它所属 Server 的颜色，读图时一眼能对上是哪一组。
+    """
+    found: list[tuple[str, str, str]] = []
+    for column in metrics.columns:
+        if column.endswith("redis_used_mem_mb"):
+            prefix = column[: -len("redis_used_mem_mb")]
+            owner = "server-redis" if not prefix else prefix.rstrip("_").replace("_", "-")
+            slot = SERVER_SLOTS.get(owner)
+            found.append((prefix, owner, SERIES_COLORS[slot] if slot is not None else EXPERIMENT))
+    return found
 
 
 def discover_targets(frame: pd.DataFrame, suffix: str) -> list[str]:
@@ -140,7 +194,7 @@ def load_sources(args: argparse.Namespace) -> dict[str, Source]:
 
 
 def load_event_marks(args: argparse.Namespace, sources: dict[str, Source], servers: list[tuple[str, str]]) -> list[tuple[float, str]]:
-    """返回 [(分钟, 标签)]：OOM 发生点 + 强杀时间线，用于在所有面板上画竖线。"""
+    """返回 [(分钟, 标签)]：OOM 发生点 + 强杀 / Redis 停机时间线，用于在所有面板上画竖线。"""
     marks: list[tuple[float, str]] = []
     metrics = sources["metrics"]
     for prefix, name in servers:
@@ -156,6 +210,12 @@ def load_event_marks(args: argparse.Namespace, sources: dict[str, Source], serve
         t0 = pd.to_datetime(metrics.frame["ts"], utc=True).iloc[0]
         for value in pd.to_datetime(chaos["ts_kill"], utc=True).dropna():
             marks.append((float((value - t0).total_seconds() / 60.0), "SIGKILL"))
+    restart_path = Path(args.redis_restarts)
+    if restart_path.is_file() and "ts_down" in pd.read_csv(restart_path, nrows=0).columns:
+        restarts = pd.read_csv(restart_path)
+        t0 = pd.to_datetime(metrics.frame["ts"], utc=True).iloc[0]
+        for value in pd.to_datetime(restarts["ts_down"], utc=True).dropna():
+            marks.append((float((value - t0).total_seconds() / 60.0), "Redis down"))
     return sorted(marks)
 
 
@@ -187,7 +247,8 @@ def draw_marks(ax: plt.Axes, marks: list[tuple[float, str]], label: bool) -> Non
     """OOM / 强杀时刻的竖线：细、半透明；文字标签只画在第一个面板的绘图区内。"""
     for position, text in marks:
         color = STATUS_CRITICAL if text.startswith("OOM") else INK["secondary"]
-        ax.axvline(position, color=color, linewidth=0.9, alpha=0.45, zorder=2)
+        linestyle = DASHED if text.startswith("Redis down") else SOLID
+        ax.axvline(position, color=color, linewidth=0.9, alpha=0.45, linestyle=linestyle, zorder=2)
         if label:
             # 贴在竖线左侧、绘图区顶部内侧，避免压到面板标题
             ax.text(
@@ -197,33 +258,39 @@ def draw_marks(ax: plt.Axes, marks: list[tuple[float, str]], label: bool) -> Non
 
 
 def label_line_ends(ax: plt.Axes, lines: list[plt.Line2D]) -> None:
-    """末端直接标数值；两条线的末端在像素上挨得太近（不足两行字高）就不标，交给图例。"""
-    if len(lines) != 2:
-        return
+    """末端直接标数值，从高到低逐个判断：与上一个已标的数值在像素上挨得不足两行字高就不标，交给图例。
+
+    线的末端彼此分得开时每条都有直标；几条线在右端汇合时只标得上其中几条——硬把标签错开会
+    让读者对不上线，所以宁可少标（图例始终在）。
+    """
     ends = []
     for line in lines:
         values = np.asarray(line.get_ydata(), dtype=float)
         if values.size and np.isfinite(values[-1]):
             ends.append(float(values[-1]))
-    if len(ends) != 2:
+    if len(ends) < 2:
         return
     ymin, ymax = ax.get_ylim()
     figure = ax.get_figure()
     axes_height_px = ax.get_position().height * figure.get_figheight() * figure.get_dpi()
-    gap_px = abs(ends[0] - ends[1]) / (ymax - ymin) * axes_height_px
     text_height_px = 8.5 * figure.get_dpi() / 72
-    if gap_px >= 2 * text_height_px:
-        for value in ends:
-            ax.annotate(
-                f"{value:,.0f}", (1.0, value), xycoords=ax.get_yaxis_transform(),
-                xytext=(5, 0), textcoords="offset points", va="center",
-                fontsize=8.5, color=INK["secondary"], annotation_clip=False,
-            )
+    labeled: list[float] = []
+    for value in sorted(ends, reverse=True):
+        if any(abs(value - other) / (ymax - ymin) * axes_height_px < 2 * text_height_px for other in labeled):
+            continue
+        labeled.append(value)
+        ax.annotate(
+            f"{value:,.0f}", (1.0, value), xycoords=ax.get_yaxis_transform(),
+            xytext=(5, 0), textcoords="offset points", va="center",
+            fontsize=8.5, color=INK["secondary"], annotation_clip=False,
+        )
 
 
 def draw_panel(ax: plt.Axes, panel: Panel, sources: dict[str, Source], marks: list[tuple[float, str]], args: argparse.Namespace, first: bool) -> None:
     style_axes(ax)
-    ax.set_title(panel.title, loc="left", fontsize=11, fontweight="bold", pad=12 if first else 10)
+    span = ax.get_subplotspec().colspan
+    full_width = span.stop - span.start == 2
+    # 标题下方留出一行给图例：图例画在绘图区外，不压数据
     ax.set_ylabel(panel.ylabel, fontsize=9)
     source = sources[panel.source]
 
@@ -268,9 +335,16 @@ def draw_panel(ax: plt.Axes, panel: Panel, sources: dict[str, Source], marks: li
         padding = 0.1 * (top - bottom) or 0.1 * top
         ax.set_ylim(max(0.0, bottom - padding), ceiling + padding)
 
+    # 图例放在标题和绘图区之间，不压数据；通栏面板一行最多 4 项，半宽面板最多 2 项，多了就换行
+    columns = min(len(lines), 4 if full_width else 2) if lines else 1
+    rows = max(1, math.ceil(len(lines) / columns))
+    ax.set_title(panel.title, loc="left", fontsize=11, fontweight="bold", pad=(28 if first else 26) + 15 * (rows - 1))
     if len(lines) >= 2:
-        # 两个及以上序列：图例永远在；末端数值标签只在两条线末端不重叠时才画
-        ax.legend(loc="best", frameon=False, fontsize=9, labelcolor=INK["secondary"])
+        # 两个及以上序列：图例永远在；末端数值标签只画彼此不重叠的那些
+        ax.legend(
+            loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=columns, frameon=False, fontsize=9,
+            labelcolor=INK["secondary"], borderaxespad=0.2, borderpad=0.0, handlelength=1.8, columnspacing=1.6,
+        )
         label_line_ends(ax, lines)
 
     draw_marks(ax, marks, label=first)
@@ -281,11 +355,26 @@ def draw_panel(ax: plt.Axes, panel: Panel, sources: dict[str, Source], marks: li
 
 
 def build_panels(servers: list[tuple[str, str]], sources: dict[str, Source]) -> list[Panel]:
-    def stack(metric: str) -> list[tuple[str, str, str, str]]:
+    metrics = sources["metrics"].frame
+    slots = color_slots([name for _, name in servers], SERVER_SLOTS)
+
+    def stack(metric: str, linestyle: str = SOLID) -> list[tuple[str, str, str, str]]:
         return [
-            (f"{prefix}_{metric}", STACK_LABEL.get(name, name), SERIES_COLORS[index], SOLID)
-            for index, (prefix, name) in enumerate(servers)
+            (f"{prefix}_{metric}", STACK_LABEL.get(name, name), SERIES_COLORS[slot], linestyle)
+            for (prefix, name), slot in zip(servers, slots, strict=True)
         ]
+
+    # PostgreSQL 容器：--containers 里带上它时才有这些列（容器名形如 <项目>-postgres-1 或 pg-single-368）
+    infra_prefix = next(
+        (column[: -len("_rss_mb")] for column in metrics.columns
+         if column.endswith("_rss_mb") and ("postgres" in column or column.startswith("pg_"))),
+        None,
+    )
+
+    def infra(metric: str) -> list[tuple[str, str, str, str]]:
+        if infra_prefix is None or f"{infra_prefix}_{metric}" not in metrics:
+            return []
+        return [(f"{infra_prefix}_{metric}", infra_prefix.replace("_", "-"), INFRA_COLOR, SOLID)]
 
     panels = [
         Panel(
@@ -297,31 +386,58 @@ def build_panels(servers: list[tuple[str, str]], sources: dict[str, Source]) -> 
             threshold_label="memory limit",
         ),
         Panel("metrics", "Server anonymous memory (page cache excluded)", "MiB", stack("anon_mb")),
-        Panel(
-            "metrics",
-            "Redis used_memory",
-            "MiB",
-            [("redis_used_mem_mb", "Redis 8.0 (backend of B)", EXPERIMENT, SOLID)],
-            threshold="redis_maxmemory_mb",
-            threshold_label="maxmemory · noeviction",
-        ),
-        Panel("metrics", "events stream length (XLEN)", "entries", [("redis_events_xlen", "XLEN events", EXPERIMENT, SOLID)]),
-        Panel("metrics", "ephemeral-* consumer groups on events", "groups", [("redis_ephemeral_groups", "ephemeral-* groups", EXPERIMENT, SOLID)]),
-        Panel("metrics", "Docket keys in Redis DB 1", "keys", [("redis_docket_keys", "DBSIZE db1", EXPERIMENT, SOLID)]),
     ]
+    if any(f"{prefix}_cpu_pct" in metrics for prefix, _ in servers) or infra("cpu_pct"):
+        panels.append(
+            Panel(
+                "metrics",
+                "Container CPU (100% = one full core)",
+                "%",
+                stack("cpu_pct") + infra("cpu_pct"),
+            )
+        )
+    if infra("rss_mb"):
+        panels.append(Panel("metrics", "PostgreSQL container memory", "MiB", infra("rss_mb")))
+    redis_targets = discover_redis(metrics)
+
+    def redis_series(metric: str) -> list[tuple[str, str, str, str]]:
+        # 每个 Redis 实例一条线；只采了主实例时就是一条
+        # 图例要短：半宽面板一行只放得下两个
+        return [
+            (f"{prefix}redis_{metric}", f"{STACK_LABEL.get(owner, owner).split(' ')[0]} · Redis of {owner}", color, SOLID)
+            for prefix, owner, color in redis_targets
+        ]
+
+    if redis_targets:
+        panels += [
+            Panel(
+                "metrics",
+                "Redis used_memory",
+                "MiB",
+                redis_series("used_mem_mb"),
+                threshold="redis_maxmemory_mb" if "redis_maxmemory_mb" in metrics else None,
+                threshold_label="maxmemory · noeviction",
+            ),
+            Panel("metrics", "events stream length (XLEN)", "entries", redis_series("events_xlen")),
+            Panel("metrics", "ephemeral-* consumer groups on events", "groups", redis_series("ephemeral_groups")),
+            Panel("metrics", "events stream pending entries", "entries", redis_series("events_pending")),
+            Panel("metrics", "Docket keys in Redis DB 1", "keys", redis_series("docket_keys")),
+        ]
 
     if "events" in sources:
         targets = discover_targets(sources["events"].frame, "_eps")
+
+        slots = color_slots(targets, TARGET_SLOTS)
 
         def per_target(metric: str, suffix: str = "", linestyle: str = SOLID) -> list[tuple[str, str, str, str]]:
             return [
                 (
                     f"{label}_{metric}",
-                    f"{label} · {TARGET_KIND.get(label, label)}{suffix}",
-                    SERIES_COLORS[index % len(SERIES_COLORS)],
+                    f"{label} · {TARGET_KIND[label]}{suffix}" if label in TARGET_KIND else f"{label}{suffix}",
+                    SERIES_COLORS[slot],
                     linestyle,
                 )
-                for index, label in enumerate(targets)
+                for label, slot in zip(targets, slots, strict=True)
             ]
 
         panels += [
@@ -339,10 +455,12 @@ def build_panels(servers: list[tuple[str, str]], sources: dict[str, Source]) -> 
     if "churn" in sources:
         targets = discover_targets(sources["churn"].frame, "_hb_ok")
 
+        slots = color_slots(targets, TARGET_SLOTS)
+
         def per_target(metric: str) -> list[tuple[str, str, str, str]]:
             return [
-                (f"{label}_{metric}", f"{label} · {TARGET_KIND.get(label, label)}", SERIES_COLORS[index % len(SERIES_COLORS)], SOLID)
-                for index, label in enumerate(targets)
+                (f"{label}_{metric}", f"{label} · {TARGET_KIND[label]}" if label in TARGET_KIND else label, SERIES_COLORS[slot], SOLID)
+                for label, slot in zip(targets, slots, strict=True)
             ]
 
         panels += [
@@ -358,11 +476,16 @@ def render(panels: list[Panel], sources: dict[str, Source], marks: list[tuple[fl
     """前 2 个面板通栏，其余两列排布；全部共享时间轴。"""
     rest_rows = math.ceil((len(panels) - 2) / 2)
     total_rows = 2 + rest_rows
-    figure = plt.figure(figsize=(14, 4.0 + 2.9 + 2.6 * rest_rows + 0.9), facecolor=INK["surface"])
-    # 右侧留出约 35px 给末端的数值标签
-    figure.subplots_adjust(left=0.055, right=0.972, top=0.925, bottom=0.05)
+    height_in = 4.0 + 2.9 + 2.6 * rest_rows + 0.9
+    figure = plt.figure(figsize=(14, height_in), facecolor=INK["surface"])
+    # 页眉（图题 + 副标题 + 第一个面板的标题和图例）按英寸留白：图矮的时候按比例留会不够
+    header_in = 1.6
+    # 右侧留出约 105px 给末端的数值标签（6 位数带千分位也不被裁掉）
+    figure.subplots_adjust(left=0.055, right=0.95, top=1 - header_in / height_in, bottom=0.05)
     grid = figure.add_gridspec(
-        total_rows, 2, height_ratios=[1.3, 1.0] + [1.0] * rest_rows, hspace=0.5, wspace=0.17
+        total_rows, 2, height_ratios=[1.3, 1.0] + [1.0] * rest_rows, hspace=0.5,
+        # 两列之间要放得下左面板的末端数值标签和右面板的 Y 轴刻度文字
+        wspace=0.27,
     )
     slots = [figure.add_subplot(grid[0, :])]
     slots.append(figure.add_subplot(grid[1, :], sharex=slots[0]))
@@ -384,10 +507,10 @@ def render(panels: list[Panel], sources: dict[str, Source], marks: list[tuple[fl
             ax.set_xlabel("elapsed time (min, relative to collector start)", fontsize=9)
 
     metrics = sources["metrics"]
-    figure.suptitle(args.title, x=0.012, y=0.993, ha="left", va="top", fontsize=15, fontweight="bold", color=INK["primary"])
+    figure.suptitle(args.title, x=0.012, y=1 - 0.08 / height_in, ha="left", va="top", fontsize=15, fontweight="bold", color=INK["primary"])
     figure.text(
-        0.012, 0.962,
-        f"elapsed {metrics.x[-1]:.1f} min · {len(metrics.frame)} samples · vertical lines = OOM kills (red) / SIGKILL chaos (gray)",
+        0.012, 1 - 0.52 / height_in,
+        f"elapsed {metrics.x[-1]:.1f} min · {len(metrics.frame)} samples · vertical lines = OOM kills (red) / SIGKILL chaos (gray) / Redis down (dashed)",
         ha="left", va="top", fontsize=9.5, color=INK["secondary"],
     )
     return figure
@@ -443,6 +566,31 @@ def slope(x: np.ndarray, values: np.ndarray, fraction: float = 0.5) -> float | N
         return None
 
 
+def value_at(x: np.ndarray, values: np.ndarray, minute: float) -> float | None:
+    """第 minute 分钟（相对 collector 起点）上的值：取第一个不早于它的采样点。"""
+    indices = np.flatnonzero((x >= minute) & np.isfinite(values))
+    return float(values[indices[0]]) if indices.size else None
+
+
+def segments(x: np.ndarray, minutes: float) -> list[tuple[float, float]]:
+    """把采样区间按 minutes 分钟切段：[(段起点, 段终点)]。"""
+    span = float(np.nanmax(x))
+    return [(start, min(start + minutes, span)) for start in np.arange(0.0, span, minutes)]
+
+
+def slope_within(x: np.ndarray, values: np.ndarray, start: float, stop: float) -> float | None:
+    """[start, stop) 这一段内的最小二乘斜率（每分钟）；不足 3 个点返回 None。"""
+    indices = np.flatnonzero((x >= start) & (x < stop) & np.isfinite(values))
+    if indices.size < 3:
+        return None
+    return slope(x[indices], values[indices], fraction=1.0)
+
+
+def mean(values: np.ndarray) -> float | None:
+    finite = values[np.isfinite(values)]
+    return float(finite.mean()) if finite.size else None
+
+
 def summarize(args: argparse.Namespace, sources: dict[str, Source], servers: list[tuple[str, str]]) -> list[str]:
     metrics = sources["metrics"].frame
     x = sources["metrics"].x
@@ -462,33 +610,49 @@ def summarize(args: argparse.Namespace, sources: dict[str, Source], servers: lis
         return column_values(metrics, f"{prefix}_{metric}")
 
     table("容器层", [name for _, name in servers])
-    line("容器 RSS 峰值", [peak(values(p, "rss_mb")) for p, _ in servers], 0, " MB")
-    line("容器 RSS 末值", [last(values(p, "rss_mb")) for p, _ in servers], 0, " MB")
-    line("容器 RSS 后 50% 斜率", [slope(x, values(p, "rss_mb")) for p, _ in servers], 2, " MB/min")
-    line("匿名内存 峰值", [peak(values(p, "anon_mb")) for p, _ in servers], 0, " MB")
-    line("匿名内存 末值", [last(values(p, "anon_mb")) for p, _ in servers], 0, " MB")
-    line("匿名内存 后 50% 斜率", [slope(x, values(p, "anon_mb")) for p, _ in servers], 2, " MB/min")
+    for label, metric in (("容器 RSS", "rss_mb"), ("匿名内存", "anon_mb")):
+        warmed = [value_at(x, values(p, metric), WARMUP_MINUTES) for p, _ in servers]
+        finals = [last(values(p, metric)) for p, _ in servers]
+        line(f"{label} 峰值", [peak(values(p, metric)) for p, _ in servers], 0, " MB")
+        line(f"{label} 第 {WARMUP_MINUTES:g} 分钟（预热基线）", warmed, 0, " MB")
+        line(f"{label} 末值", finals, 0, " MB")
+        line(f"{label} 预热后净增量（末值 − 基线）", [None if a is None or b is None else b - a for a, b in zip(warmed, finals, strict=True)], 0, " MB")
+        line(f"{label} 后 50% 斜率", [slope(x, values(p, metric)) for p, _ in servers], 2, " MB/min")
+    line("CPU 均值", [mean(values(p, "cpu_pct")) for p, _ in servers], 0, " %")
+    line("CPU 峰值", [peak(values(p, "cpu_pct")) for p, _ in servers], 0, " %")
     line("重启次数（restart 策略触发）", [last(values(p, "restart_count")) for p, _ in servers])
     line("OOM 次数（docker oom 事件）", [peak(values(p, "oom_count")) for p, _ in servers])
 
-    experiment_backend = next((name for _, name in servers if "redis" in name), "Redis")
-    table("实验组后端 Redis", [experiment_backend])
-    for label, name, unit in (
-        ("Redis used_memory 峰值 / 末值", "redis_used_mem_mb", " MB"),
-        ("Redis 客户端连接数 峰值 / 末值", "redis_connected_clients", ""),
-        ("Redis 命令速率 峰值", "redis_ops_per_s", ""),
-        ("events 流 XLEN 峰值 / 末值", "redis_events_xlen", ""),
-        ("events 流消费组总数 峰值 / 末值", "redis_events_groups_total", ""),
-        ("ephemeral-* 消费组 峰值 / 末值", "redis_ephemeral_groups", ""),
-        ("events 流 pending 条目 峰值 / 末值", "redis_events_pending", ""),
-        ("DB 0 键数 峰值 / 末值", "redis_db0_keys", ""),
-        ("Docket 键数（DB 1）峰值 / 末值", "redis_docket_keys", ""),
-    ):
-        series = column_values(metrics, name)
-        if "峰值 / 末值" in label:
-            line(label, [f"{fmt(peak(series), 0, unit)} / {fmt(last(series), 0, unit)}"])
-        else:
-            line(label, [peak(series)], 0, unit)
+    # 调度负载下 RSS 会被约 60s 一次的调度抖动干扰，整段斜率会盖不住“先快后慢”：按段再看一遍
+    table(f"容器 RSS 分段斜率（每 {SEGMENT_MINUTES:g} 分钟一段，MB/min）", [name for _, name in servers])
+    for start, stop in segments(x, SEGMENT_MINUTES):
+        line(f"{start:.0f}–{stop:.0f} 分钟", [slope_within(x, values(p, "rss_mb"), start, stop) for p, _ in servers], 2)
+
+    # --containers 里带上的其他容器（例如共用的 postgres），确认它没有成为公共瓶颈
+    others = [c[: -len("_rss_mb")] for c in metrics.columns if c.endswith("_rss_mb") and not c.startswith("server_")]
+    if others:
+        table("其他容器", [prefix.replace("_", "-") for prefix in others])
+        line("容器 RSS 峰值 / 末值", [f"{fmt(peak(values(p, 'rss_mb')))} / {fmt(last(values(p, 'rss_mb')))}" for p in others])
+        line("CPU 均值 / 峰值", [f"{fmt(mean(values(p, 'cpu_pct')), 0, ' %')} / {fmt(peak(values(p, 'cpu_pct')), 0, ' %')}" for p in others])
+
+    for prefix, owner, _ in discover_redis(metrics):
+        table("实验组后端 Redis" if not prefix else "其他 Redis 后端", [owner])
+        for label, name, unit in (
+            ("Redis used_memory 峰值 / 末值", "redis_used_mem_mb", " MB"),
+            ("Redis 客户端连接数 峰值 / 末值", "redis_connected_clients", ""),
+            ("Redis 命令速率 峰值", "redis_ops_per_s", ""),
+            ("events 流 XLEN 峰值 / 末值", "redis_events_xlen", ""),
+            ("events 流消费组总数 峰值 / 末值", "redis_events_groups_total", ""),
+            ("ephemeral-* 消费组 峰值 / 末值", "redis_ephemeral_groups", ""),
+            ("events 流 pending 条目 峰值 / 末值", "redis_events_pending", ""),
+            ("DB 0 键数 峰值 / 末值", "redis_db0_keys", ""),
+            ("Docket 键数（DB 1）峰值 / 末值", "redis_docket_keys", ""),
+        ):
+            series = column_values(metrics, f"{prefix}{name}")
+            if "峰值 / 末值" in label:
+                line(label, [f"{fmt(peak(series), 0, unit)} / {fmt(last(series), 0, unit)}"])
+            else:
+                line(label, [peak(series)], 0, unit)
 
     if "events" in sources:
         events = sources["events"].frame

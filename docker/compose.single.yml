@@ -1,0 +1,42 @@
+# 单 Server + 独立 PostgreSQL：PG 写放大 / 锁冲突对比（阶段 1C）。
+# 每个版本各起一个项目，各有自己的 PG 实例，WAL 和锁统计才能归因到版本上。
+#
+#   SERVER_TAG=368 SERVER_IMAGE=prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11 \
+#     SERVER_PORT=4310 PG_PORT=5440 docker compose -f docker/compose.single.yml up -d --wait
+#
+# 容器名以 server- 开头，telemetry/collector.py 和 plot_report.py 能直接发现它。
+name: prefect-single-${SERVER_TAG:?需要 SERVER_TAG，例如 368}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pg-single-${SERVER_TAG}
+    # 预加载 pg_stat_statements，才能把 WAL 归因到具体语句
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+    environment:
+      POSTGRES_USER: prefect
+      POSTGRES_PASSWORD: prefect
+      POSTGRES_DB: prefect
+    ports:
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prefect"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    image: ${SERVER_IMAGE:?需要 SERVER_IMAGE}
+    container_name: server-single-${SERVER_TAG}
+    command: prefect server start --host 0.0.0.0 --port 4200
+    # 这里不压内存上限：比的是 PG 写入量，不想让 OOM 重启混进来
+    mem_limit: ${MEM_LIMIT:-768m}
+    memswap_limit: ${MEM_LIMIT:-768m}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-4300}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    depends_on:
+      postgres: { condition: service_healthy }

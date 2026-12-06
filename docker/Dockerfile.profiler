@@ -1,0 +1,11 @@
+# 阶段 0 探针镜像：在实验室镜像上加一个 memray，用来在 Server 进程内抓内存分配的调用栈。
+#
+# 只给对照组 server-mem 用：docker/profiler-compose.yml 把它的 image / command 换成本镜像
+# 和 telemetry/memray_launch.py，其余服务不变；默认双栈仍然用 docker/Dockerfile.prefect。
+#
+# 构建后自检：
+#   docker run --rm <image> memray --version
+ARG BASE_IMAGE=prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11
+FROM ${BASE_IMAGE}
+
+RUN pip install --no-cache-dir "memray==1.21.0"

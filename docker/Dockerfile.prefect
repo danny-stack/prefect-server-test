@@ -1,15 +1,25 @@
-# Prefect 3.6.8 + prefect-redis 0.2.11 实验镜像
+# Prefect Server + prefect-redis 实验镜像
 #
-# prefect-redis 从 0.2.12 起要求 prefect>=3.7.4，因此锁定 prefect==3.6.8 时
-# 能无冲突安装的最高版本是 0.2.11（pip 的依赖解析已限制 prefect 不得被顺带升级）。
-#
-# 对照组 server-mem 与实验组 server-redis 共用同一个镜像，二者的唯一差别是
+# 默认是对照组 server-mem 与实验组 server-redis 共用的 3.6.8 + prefect-redis 0.2.11：二者的唯一差别是
 # docker-compose.yml 里的环境变量（是否把消息总线 / Docket 指向 Redis）。
+# prefect-redis 从 0.2.12 起要求 prefect>=3.7.4，所以锁定 prefect==3.6.8（整个 3.6.x 线都一样）时
+# 能无冲突安装的最高版本是 0.2.11。
+#
+# 两个版本都可以用 --build-arg 覆盖，用来搭“新版本 Server + 它能用的最高 prefect-redis”：
+#   docker build -f docker/Dockerfile.prefect --build-arg PREFECT_VERSION=3.6.29 \
+#     -t prefect-368-redis8-lab/prefect:3.6.29-redis0.2.11 .
+#   docker build -f docker/Dockerfile.prefect --build-arg PREFECT_VERSION=3.9.6 --build-arg PREFECT_REDIS_VERSION=0.3.2 \
+#     -t prefect-368-redis8-lab/prefect:3.9.6-redis0.3.2 .
 #
 # 构建后自检：
-#   docker run --rm <image> prefect version   # 期望 Version: 3.6.8，且列出 prefect-redis: 0.2.11
-FROM prefecthq/prefect:3.6.8-python3.12
+#   docker run --rm <image> prefect version   # 期望 Version 和 Integrations 里的 prefect-redis 版本符合预期
+ARG PREFECT_VERSION=3.6.8
+FROM prefecthq/prefect:${PREFECT_VERSION}-python3.12
 
+ARG PREFECT_VERSION
+ARG PREFECT_REDIS_VERSION=0.2.11
+# pip 的依赖解析会挡住把 prefect 顺带升级的 prefect-redis 版本；pip check 再确认一遍没有冲突的依赖
 RUN pip install --no-cache-dir \
-    "prefect==3.6.8" \
-    "prefect-redis==0.2.11"
+    "prefect==${PREFECT_VERSION}" \
+    "prefect-redis==${PREFECT_REDIS_VERSION}" \
+    && pip check

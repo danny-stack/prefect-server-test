@@ -1,0 +1,44 @@
+# 阶段 0 探针：把对照组 server-mem 换成带 memray 的镜像，并在进程内分窗口跟踪内存分配。
+# 叠加在主 compose 之上使用，其余服务的定义不变：
+#
+#   docker compose -f docker-compose.yml -f docker/profiler-compose.yml \
+#     up -d --build --wait server-mem            # 只起 server-mem（及其依赖 postgres）
+#
+# PROBE_SKIP=300 PROBE_WINDOW=9999 是“预热后的净增长”视图；PROBE_MEM_SAMPLE=1 额外记进程内存拆解（mem_sample.csv）。
+# dump 落在宿主机 ${PROBE_OUT:-data/current/memray}/（默认值即 make collect 的数据目录下）。
+# 探针跑完后用不带本文件的 docker compose up -d --wait 把 server-mem 换回常规镜像。
+services:
+  server-mem:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.profiler
+    image: prefect-368-redis8-lab/prefect:3.6.8-memray
+    # 启动器与 prefect CLI 跑在同一个进程里，跟踪按 --window 秒切成顺序的窗口
+    command:
+      [
+        "python",
+        "/opt/profiler/memray_launch.py",
+        "--out-dir",
+        "/dumps",
+        "--window",
+        "${PROBE_WINDOW:-90}",
+        "--skip",
+        "${PROBE_SKIP:-0}",
+        "--",
+        "prefect",
+        "server",
+        "start",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "4200",
+      ]
+    environment:
+      # 设成 /dumps/mem_sample.csv 就按 10 秒一次记进程内存拆解（PROBE_MEM_SAMPLE=1）
+      MEM_SAMPLE_PATH: ${PROBE_MEM_SAMPLE_PATH:-}
+      # PROBE_MEMRAY_NATIVE=1：连原生分配一起跟踪
+      MEMRAY_NATIVE: ${PROBE_MEMRAY_NATIVE:-}
+    volumes:
+      - ./telemetry/memray_launch.py:/opt/profiler/memray_launch.py:ro
+      # 相对路径必须带 ./ 前缀，否则 compose 会把它当成具名卷
+      - ./${PROBE_OUT:-data/current/memray}:/dumps

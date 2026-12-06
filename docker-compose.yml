@@ -1,27 +1,38 @@
-# 同机双栈对照实验：Prefect 3.6.8 纯内存模式 vs Prefect 3.6.8 + Redis 8.0
+# 同机多组对照实验：Prefect 3.6.8 纯内存模式 vs Prefect 3.6.8 + Redis 8.0
 #
-#   server-mem    对照组 A：默认内存模式（In-Memory Broker + memory:// Docket）
-#   server-redis  实验组 B：prefect-redis 0.2.11 接管事件总线（Redis DB 0）+ Docket（Redis DB 1）
+#   server-mem        对照组 A：默认内存模式（In-Memory Broker + memory:// Docket）
+#   server-redis      实验组 B：prefect-redis 0.2.11 接管事件总线（Redis DB 0）+ Docket（Redis DB 1）
 #
 # 两个 Server 共用同一个镜像、相同的容器内存上限、同一 PostgreSQL 实例里的两个独立库，
 # 由 loadgen/ 里的统一压测器注入完全相同的流量。
 #
+# 版本升级对比（组合甲，需要 --profile upgrade-ab 才会启动）：
+#   server-mem-3629   C 组：官方镜像 3.6.29，纯内存，库 prefect_3629，宿主机 4202
+#   server-mem-396    D 组：官方镜像 3.9.6，纯内存，库 prefect_396，宿主机 4203
+#
+# 新版本 + Redis（组合乙，需要 --profile redis-ab 才会启动；镜像用 make build-ab 构建）：
+#   server-redis-3629  F 组：3.6.29 + prefect-redis 0.2.11，自带 redis-3629，库 prefect_redis_3629，宿主机 4204
+#   server-redis-396   E 组：3.9.6 + prefect-redis 0.3.2，自带 redis-396，库 prefect_redis_396，宿主机 4205
+#   每组一个独立 Redis：事件流名和 Docket 键前缀是固定的，共用一个实例会互相抢消费。
+#
 # 可用环境变量覆盖的开关（例如 MEM_LIMIT=512m docker compose up -d）：
-#   MEM_LIMIT            两个 Server 的内存上限（默认 768m，同时禁用 swap）
+#   MEM_LIMIT            各 Server 的内存上限（默认 768m，同时禁用 swap）
 #   REDIS_MAXMEMORY      Redis maxmemory（默认 512mb，策略固定为 noeviction）
 #   REDIS_PASSWORD       Redis 密码（默认 lab_redis_pwd）
 #   TRIM_IDLE_THRESHOLD  实验组空闲消费者组裁剪阈值，秒（默认 60，生产默认 300）
 #   TRIM_EVERY           实验组流裁剪 / 空消费组巡检周期，秒（默认 60）
 #   DOCKET_URL           实验组 Docket 后端；设为 memory:// 即“只迁事件队列、漏迁 Docket”的对照轮次
+#   PG_MAX_CONNECTIONS / PG_SHARED_BUFFERS   PostgreSQL 参数（默认 300 / 512MB）
 #   MEM_PORT / REDIS_STACK_PORT / REDIS_PORT   宿主机端口（默认 4200 / 4201 / 6379）
+#   REDIS_APPENDONLY   Redis 是否开 AOF（默认 no；组合乙的断连演练里设为 yes，重启后数据还在）
+#   MEM3629_PORT / MEM396_PORT             C / D 组的宿主机端口（默认 4202 / 4203）
+#   REDIS3629_STACK_PORT / REDIS396_STACK_PORT   F / E 组的宿主机端口（默认 4204 / 4205）
+#   REDIS3629_PORT / REDIS396_PORT         F / E 组各自 Redis 的宿主机端口（默认 6381 / 6382）
 
 name: prefect-368-redis8-lab
 
+# 四个 Server 共有的运行参数；镜像由各服务自己指定（x-lab-server 或官方镜像）。
 x-prefect-server: &prefect-server
-  build:
-    context: .
-    dockerfile: docker/Dockerfile.prefect
-  image: prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11
   command: prefect server start --host 0.0.0.0 --port 4200
   # 压低内存上限且不允许使用 swap，让增长曲线更快暴露、OOMKill 行为可复现。
   # 默认 768m 下两个场景的对照组都不会 OOM；复现对照组 OOM 用 MEM_LIMIT=320m + 3000 个 Deployment（见 README“实测结论”）
@@ -40,9 +51,45 @@ x-prefect-server: &prefect-server
       max-size: "50m"
       max-file: "3"
 
+# 对照组 A 与实验组 B 共用的实验室镜像（Prefect 3.6.8 + prefect-redis 0.2.11）
+x-lab-server: &lab-server
+  <<: *prefect-server
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.prefect
+  image: prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11
+
+# 实验组 B 和组合乙各组共用的 Redis 定义（各自带端口 / profile）
+x-redis: &redis
+  image: redis:8.0-alpine
+  command: >
+    redis-server
+    --requirepass ${REDIS_PASSWORD:-lab_redis_pwd}
+    --maxmemory ${REDIS_MAXMEMORY:-512mb}
+    --maxmemory-policy noeviction
+    --appendonly ${REDIS_APPENDONLY:-no}
+    --save ""
+  healthcheck:
+    test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-lab_redis_pwd}", "ping"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:16-alpine
+    # 四组同场时最多有 4 个 Server 的连接池叠在同一个实例上：调大连接数上限和共享缓冲区，
+    # 避免把默认的 100 个连接、128MB shared_buffers 当成公共瓶颈。
+    command:
+      [
+        "postgres",
+        "-c",
+        "max_connections=${PG_MAX_CONNECTIONS:-300}",
+        "-c",
+        "shared_buffers=${PG_SHARED_BUFFERS:-512MB}",
+      ]
+    shm_size: 512m
     environment:
       POSTGRES_USER: prefect
       POSTGRES_PASSWORD: prefect
@@ -56,25 +103,13 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:8.0-alpine
-    command: >
-      redis-server
-      --requirepass ${REDIS_PASSWORD:-lab_redis_pwd}
-      --maxmemory ${REDIS_MAXMEMORY:-512mb}
-      --maxmemory-policy noeviction
-      --save ""
+    <<: *redis
     ports:
       - "${REDIS_PORT:-6379}:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-lab_redis_pwd}", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    restart: unless-stopped
 
   # 对照组 A：纯默认内存模式（In-Memory Broker + memory:// Docket）
   server-mem:
-    <<: *prefect-server
+    <<: *lab-server
     container_name: server-mem
     ports:
       - "${MEM_PORT:-4200}:4200"
@@ -87,7 +122,7 @@ services:
 
   # 实验组 B：Redis 8.0 接管事件总线（DB 0）+ Docket（DB 1）
   server-redis:
-    <<: *prefect-server
+    <<: *lab-server
     container_name: server-redis
     ports:
       - "${REDIS_STACK_PORT:-4201}:4200"
@@ -108,3 +143,101 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+
+  # C 组（组合甲）：保守升级线 3.6.29，纯内存模式，官方镜像、零构建。
+  server-mem-3629:
+    <<: *prefect-server
+    image: prefecthq/prefect:3.6.29-python3.12
+    container_name: server-mem-3629
+    profiles: ["upgrade-ab"]
+    ports:
+      - "${MEM3629_PORT:-4202}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect_3629
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # D 组（组合甲）：最新稳定版 3.9.6，纯内存模式，官方镜像、零构建。
+  server-mem-396:
+    <<: *prefect-server
+    image: prefecthq/prefect:3.9.6-python3.12
+    container_name: server-mem-396
+    profiles: ["upgrade-ab"]
+    ports:
+      - "${MEM396_PORT:-4203}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect_396
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # F 组（组合乙）：保守升级线 3.6.29 + 它能装的最高 prefect-redis（仍为 0.2.11，0.2.12 起要求 prefect>=3.7.4）
+  server-redis-3629:
+    <<: *prefect-server
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.prefect
+      args:
+        PREFECT_VERSION: "3.6.29"
+        PREFECT_REDIS_VERSION: "0.2.11"
+    image: prefect-368-redis8-lab/prefect:3.6.29-redis0.2.11
+    container_name: server-redis-3629
+    profiles: ["redis-ab"]
+    ports:
+      - "${REDIS3629_STACK_PORT:-4204}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect_redis_3629
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+      PREFECT_MESSAGING_BROKER: prefect_redis.messaging
+      PREFECT_MESSAGING_CACHE: prefect_redis.messaging
+      PREFECT_SERVER_EVENTS_CAUSAL_ORDERING: prefect_redis.ordering
+      PREFECT_REDIS_MESSAGING_URL: redis://:${REDIS_PASSWORD:-lab_redis_pwd}@redis-3629:6379/0
+      PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_IDLE_THRESHOLD: "${TRIM_IDLE_THRESHOLD:-60}"
+      PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_EVERY: "${TRIM_EVERY:-60}"
+      PREFECT_SERVER_DOCKET_URL: ${DOCKET_URL:-redis://:${REDIS_PASSWORD:-lab_redis_pwd}@redis-3629:6379/1}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis-3629: { condition: service_healthy }
+
+  redis-3629:
+    <<: *redis
+    container_name: redis-3629
+    profiles: ["redis-ab"]
+    ports:
+      - "${REDIS3629_PORT:-6381}:6379"
+
+  # E 组（组合乙）：最新稳定版 3.9.6 + prefect-redis 0.3.x
+  server-redis-396:
+    <<: *prefect-server
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.prefect
+      args:
+        PREFECT_VERSION: "3.9.6"
+        PREFECT_REDIS_VERSION: "0.3.2"
+    image: prefect-368-redis8-lab/prefect:3.9.6-redis0.3.2
+    container_name: server-redis-396
+    profiles: ["redis-ab"]
+    ports:
+      - "${REDIS396_STACK_PORT:-4205}:4200"
+    environment:
+      PREFECT_API_DATABASE_CONNECTION_URL: postgresql+asyncpg://prefect:prefect@postgres:5432/prefect_redis_396
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+      PREFECT_MESSAGING_BROKER: prefect_redis.messaging
+      PREFECT_MESSAGING_CACHE: prefect_redis.messaging
+      PREFECT_SERVER_EVENTS_CAUSAL_ORDERING: prefect_redis.ordering
+      PREFECT_REDIS_MESSAGING_URL: redis://:${REDIS_PASSWORD:-lab_redis_pwd}@redis-396:6379/0
+      PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_IDLE_THRESHOLD: "${TRIM_IDLE_THRESHOLD:-60}"
+      PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_EVERY: "${TRIM_EVERY:-60}"
+      PREFECT_SERVER_DOCKET_URL: ${DOCKET_URL:-redis://:${REDIS_PASSWORD:-lab_redis_pwd}@redis-396:6379/1}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis-396: { condition: service_healthy }
+
+  redis-396:
+    <<: *redis
+    container_name: redis-396
+    profiles: ["redis-ab"]
+    ports:
+      - "${REDIS396_PORT:-6382}:6379"

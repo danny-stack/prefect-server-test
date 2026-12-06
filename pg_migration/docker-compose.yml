@@ -1,0 +1,101 @@
+# 阶段二：PostgreSQL 迁移与兼容性演练（PG-1 ～ PG-5）。
+#
+# 与压测环境完全隔离：独立的 PostgreSQL 16 容器、独立的 compose 项目（prefect-pg-migration）。
+# 每个实验都从同一份 3.6.8 脏库快照 snapshots/baseline_368.dump 还原出一个库，再让对应版本的 Server 去迁。
+#
+#   postgres        独立的 postgres:16-alpine。预加载 pg_stat_statements（PG-2 把 WAL 归因到语句），
+#                   打开 log_lock_waits：锁等待超过 deadlock_timeout 就写一行日志
+#   server-368      3.6.8（实验室镜像，纯内存模式），用来造数和做回退演练；造数时宿主机上的 loadgen 要访问，所以发布了端口
+#   server-3629     3.6.29（官方镜像）
+#   server-396      3.9.6（官方镜像）；PG-4 / PG-5 造新数据时要访问，所以发布了端口
+#   server-396-b    3.9.6 的第二个副本，只在 PG-3（多副本并发迁移）里和 server-396 同时启动
+#   client-368      3.6.8 的真实 SDK / Worker（PG-5 混跑、造数）
+#   client-396      3.9.6 的真实 SDK / Worker（PG-5 混跑）
+#
+# Server 的连接串、是否在启动时自动迁移、迁移超时都由实验脚本按场景用环境变量覆盖（见 lib.sh 的 run_server）。
+name: prefect-pg-migration
+
+x-server: &server
+  command: prefect server start --host 0.0.0.0 --port 4200
+  # PG-3 的“多副本自动迁移”场景会把它改成 on-failure，复现容器反复重启
+  restart: ${SERVER_RESTART:-no}
+  environment: &server-env
+    PREFECT_API_DATABASE_CONNECTION_URL: ${DB_URL:-postgresql+asyncpg://prefect:prefect@postgres:5432/prefect}
+    PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    PREFECT_SERVER_DATABASE_MIGRATE_ON_START: ${MIGRATE_ON_START:-true}
+
+x-client: &client
+  restart: "no"
+  volumes:
+    - ./flows:/lab/flows:ro
+    - ./clients:/lab/clients:ro
+  environment:
+    PREFECT_API_URL: ${CLIENT_API_URL:-http://server-368:4200/api}
+    PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pg-migration
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_lock_waits=on
+      - -c
+      - deadlock_timeout=200ms
+      - -c
+      - log_min_duration_statement=1s
+    environment:
+      POSTGRES_USER: prefect
+      POSTGRES_PASSWORD: prefect
+      POSTGRES_DB: prefect
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./snapshots:/snapshots
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prefect"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  server-368:
+    <<: *server
+    image: prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11
+    ports:
+      - "127.0.0.1:${SERVER_368_PORT:-4301}:4200"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  server-3629:
+    <<: *server
+    image: prefecthq/prefect:3.6.29-python3.12
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  server-396:
+    <<: *server
+    image: prefecthq/prefect:3.9.6-python3.12
+    ports:
+      - "127.0.0.1:${SERVER_396_PORT:-4303}:4200"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  server-396-b:
+    <<: *server
+    image: prefecthq/prefect:3.9.6-python3.12
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  client-368:
+    <<: *client
+    image: prefect-368-redis8-lab/prefect:3.6.8-redis0.2.11
+
+  client-396:
+    <<: *client
+    image: prefecthq/prefect:3.9.6-python3.12
+
+volumes:
+  pgdata:

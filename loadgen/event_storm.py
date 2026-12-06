@@ -363,7 +363,7 @@ def print_summary(
         _common.render_table(
             ["目标", "成功事件", "失败批次", "跳过批次", "平均 ev/s", "整体 p95"],
             rows,
-            [8, 12, 10, 10, 12, 12],
+            [12, 12, 10, 10, 12, 12],
         )
     )
     for target in targets:
